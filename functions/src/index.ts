@@ -167,6 +167,98 @@ async function getFirebaseDownloadUrl(bucket: string, filePath: string): Promise
   return `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodeURIComponent(filePath)}?alt=media&token=${firstToken}`;
 }
 
+/** Loose part-number comparison: suppliers punctuate one lens three ways. */
+function partKey(name: unknown): string {
+  return String(name ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+/** A reader's stand-in for a blank is not a name. */
+function statesAPartNumber(name: unknown): boolean {
+  const t = String(name ?? "").trim();
+  if (partKey(t).length < 3) return false;
+  return !/^\(?\s*(part\s*number|p\/?n|name)?\s*(not\s*(stated|given|specified)|unknown|n\/?a|tbd)\s*\)?$/i.test(t);
+}
+
+/**
+ * The diagonal a sensor description implies, in mm.
+ *
+ * Pixel count times pitch where the sheet gives them, since that is the only
+ * figure that is actually true; an explicit diagonal second; a width by
+ * height pair last. The optical format label is never used: "1/4 inch" is
+ * marketing shorthand that was 13% adrift on the VD56G3 and 30% on the
+ * VD55G1.
+ */
+function sensorDiagonal(text: unknown): number | null {
+  const t = String(text ?? "");
+  const px = t.match(/(\d{3,5})\s*\(?H?\)?\s*[x\u00d7*]\s*(\d{3,5})\s*\(?V?\)?/i);
+  const pitch = t.match(/(\d+(?:\.\d+)?)\s*(?:um|\u00b5m|\u03bcm)/i);
+  if (px && pitch) {
+    const w = Number(px[1]) * Number(pitch[1]) / 1000;
+    const h = Number(px[2]) * Number(pitch[1]) / 1000;
+    if (w > 0 && h > 0) return Math.hypot(w, h);
+  }
+  const dia = t.match(/dia\.?\s*=?\s*(\d+(?:\.\d+)?)/i);
+  if (dia) return Number(dia[1]);
+  const mm = t.match(/(\d+(?:\.\d+)?)\s*[x\u00d7*]\s*(\d+(?:\.\d+)?)\s*mm/i);
+  if (mm) return Math.hypot(Number(mm[1]), Number(mm[2]));
+  return null;
+}
+
+/**
+ * Are these the same sensor?
+ *
+ * Within 2% on the diagonal counts as the same. Isaac's rule is that the
+ * same part number measured on a different sensor is a different lens row,
+ * because its angles only hold for the sensor they were measured on, so
+ * getting this wrong either merges two lenses or splits one.
+ */
+function sameSensor(a: unknown, b: unknown): boolean {
+  const da = sensorDiagonal(a);
+  const db = sensorDiagonal(b);
+  if (da === null || db === null) {
+    const ta = String(a ?? "").trim().toLowerCase();
+    const tb = String(b ?? "").trim().toLowerCase();
+    // Nothing usable stated either side is not evidence of a difference.
+    if (!ta || !tb) return true;
+    return ta === tb;
+  }
+  return Math.abs(da - db) / Math.max(da, db) < 0.02;
+}
+
+const MEASURED_FIELDS = [
+  "sensorSize", "efl", "maxImageCircle", "fNo", "fovD", "fovH", "fovV",
+  "ttl", "tvDistortion", "relativeIllumination", "chiefRayAngle",
+  "mountType", "lensStructure", "countryOfOrigin",
+];
+
+const isBlank = (v: unknown): boolean =>
+  v === undefined || v === null || String(v).trim() === "";
+
+const SPREADSHEET = "application/vnd.spreadsheet";
+
+/**
+ * What kind of document this is, by extension.
+ *
+ * Only the formats Vertex can read as a document or a picture are listed.
+ * Anything else is left alone rather than guessed at: a file we cannot read
+ * should do nothing at all, not produce an empty lens.
+ */
+function fileKind(filePath: string): { mimeType: string; isPdf: boolean } | null {
+  const ext = (filePath.match(/\.([a-z0-9]+)$/i)?.[1] ?? "").toLowerCase();
+  switch (ext) {
+    case "pdf": return { mimeType: "application/pdf", isPdf: true };
+    case "jpg":
+    case "jpeg": return { mimeType: "image/jpeg", isPdf: false };
+    case "png": return { mimeType: "image/png", isPdf: false };
+    case "webp": return { mimeType: "image/webp", isPdf: false };
+    case "heic": return { mimeType: "image/heic", isPdf: false };
+    case "xlsx":
+    case "xls":
+    case "csv": return { mimeType: SPREADSHEET, isPdf: false };
+    default: return null;
+  }
+}
+
 async function getPdfText(bucket: string, filePath: string): Promise<string> {
   const file = getStorage().bucket(bucket).file(filePath);
   const [buf] = await file.download();
@@ -194,8 +286,39 @@ export const onLensPdfUploaded = onObjectFinalized(
     const filePath = event.data.name || "";
     const bucket = event.data.bucket;
 
-    if (!filePath.endsWith(".pdf")) {
-      logger.info("Not a PDF, skipping", { filePath });
+    /*
+     * Datasheets do not always arrive as PDFs.
+     *
+     * Suppliers send a photo of a printed sheet, a screenshot, or a
+     * spreadsheet. Refusing everything but PDF meant those had to be
+     * converted by hand before they could be used at all.
+     *
+     * A picture goes the same way an image-only PDF does: Vertex reads it
+     * directly. A spreadsheet does not, and is deliberately not handled here:
+     * its figures are in cells, so reading it with a model would be throwing
+     * away exact values in favour of a guess at them. That path belongs with
+     * the engine's spreadsheet reader, which already copes with the spacer
+     * columns, fullwidth labels and request-and-answer layouts these sheets use.
+     */
+    const kind = fileKind(filePath);
+    if (!kind) {
+      logger.info("Not a file we read, skipping", { filePath });
+      return;
+    }
+    if (kind.mimeType === SPREADSHEET) {
+      logger.info("Spreadsheet upload, not yet handled here", { filePath });
+      await getFirestore()
+        .collection(filePath.startsWith("supplier-datasheets/") ? "supplier_lenses" : "products")
+        .doc(filePath.replace(/[^a-zA-Z0-9]/g, "_"))
+        .set({
+          sourcePath: filePath,
+          extractionStatus: "needs_review",
+          source: "datasheet",
+          debug_error: "Spreadsheet uploads are stored but not yet read automatically. "
+            + "The figures are in cells and deserve the spreadsheet reader rather than a model.",
+          updatedAt: new Date(),
+          createdAt: new Date(),
+        }, { merge: true });
       return;
     }
 
@@ -238,7 +361,12 @@ export const onLensPdfUploaded = onObjectFinalized(
       }, { merge: true });
 
       const pdfUrl = await getFirebaseDownloadUrl(bucket, filePath);
-      const fullText = await getPdfText(bucket, filePath);
+      /*
+       * A picture has no text layer to look for, so do not go looking.
+       * pdf-parse on a JPEG throws, and the thrown error would be recorded
+       * as a failed extraction when nothing has actually gone wrong.
+       */
+      const fullText = kind.isPdf ? await getPdfText(bucket, filePath) : "";
       const relevantText = pickRelevantText(fullText, 12000);
 
       /*
@@ -255,8 +383,10 @@ export const onLensPdfUploaded = onObjectFinalized(
        * characters.
        */
       const textCharacters = fullText.replace(/\s/g, "").length;
-      const hasTextLayer = textCharacters >= 200;
-      logger.info("PDF text layer", { filePath, textCharacters, hasTextLayer });
+      const hasTextLayer = kind.isPdf && textCharacters >= 200;
+      logger.info("PDF text layer", {
+        filePath, textCharacters, hasTextLayer, mimeType: kind.mimeType,
+      });
 
       const prompt = `You are a precise optical lens data extractor. This datasheet may describe ONE lens or MULTIPLE lenses for different sensor sizes.
 
@@ -286,7 +416,7 @@ Extract ALL lenses from this datasheet. Return ONLY a valid JSON object with no 
 If the datasheet covers multiple sensor sizes, include one entry per sensor size in the lenses array. If it covers only one lens, the array will have one element.
 
 ${hasTextLayer ? `Datasheet text:
-${relevantText}` : `The datasheet is attached as a PDF. Everything on it is drawn rather than typed, so read the figures from the page itself. Read only what is printed: never infer a value from what you know about lenses, and never compute one that is not shown.`}
+${relevantText}` : `The datasheet is attached as ${kind.isPdf ? "a PDF whose contents are drawn rather than typed" : "a photograph or screenshot of a printed sheet"}. Read the figures from the page itself.${kind.isPdf ? "" : " A photograph may be at an angle, unevenly lit or soft in places: where a digit is not clearly legible, say so in uncertainFields rather than reading it as the digit it most resembles."} Read only what is printed: never infer a value from what you know about lenses, and never compute one that is not shown.`}
 
 For any field you are less than 85% certain of, leave the field out and name it in uncertainFields. A figure that is wrong but looks confident is far worse than one marked for checking: it gets quoted to a customer. Add "uncertainFields": ["fieldName", ...] to each lens, empty when you are sure of everything you filled in.`;
 
@@ -302,7 +432,7 @@ For any field you are less than 85% certain of, leave the field out and name it 
         hasTextLayer
           ? [{ text: prompt }]
           : [
-            { fileData: { fileUri: `gs://${bucket}/${filePath}`, mimeType: "application/pdf" } },
+            { fileData: { fileUri: `gs://${bucket}/${filePath}`, mimeType: kind.mimeType } },
             { text: prompt },
           ],
       );
@@ -365,8 +495,85 @@ For any field you are less than 85% certain of, leave the field out and name it 
           debug_pdfText_sample: fullText.slice(0, 500),
           debug_aiRaw: rawText.slice(0, 1000),
         };
-        await docRef.set(lensData, { merge: true });
-        logger.info("Lens extracted successfully", { filePath, name: lensArray[0].name });
+        /*
+         * Put this on the lens it belongs to, not on its own filename.
+         *
+         * The document id used to come from the storage path, so the same
+         * lens uploaded as 2D25A-0JG.pdf and 2D25A-0JG[ Model (1).pdf became
+         * two rows with the same name. The part number decides where a lens
+         * lives; the filename only decides where to report a failure.
+         *
+         * Isaac's rules, unchanged from the engine: a figure already in the
+         * database is never overwritten by an upload, only blanks are
+         * filled, a disagreement is recorded rather than resolved, and the
+         * same part number on a different sensor becomes its own row because
+         * its angles only hold for the sensor they were measured on.
+         */
+        const name = lensArray[0]?.name;
+        let home = docRef;
+        let action = "new lens";
+        const conflicts: Record<string, string> = {};
+
+        if (statesAPartNumber(name)) {
+          const key = partKey(name);
+          const existing = await db.collection(target.collection)
+            .where("partKey", "==", key).get();
+
+          const onSameSensor = existing.docs.find(
+            (doc) => sameSensor(lensData.sensorSize, doc.data().sensorSize),
+          );
+
+          if (onSameSensor) {
+            home = onSameSensor.ref;
+            action = "filled gaps on the existing lens";
+            const have = onSameSensor.data();
+            for (const field of MEASURED_FIELDS) {
+              const mine = (lensData as Record<string, unknown>)[field];
+              const theirs = have[field];
+              if (isBlank(mine)) continue;
+              if (isBlank(theirs)) continue;          // a blank is ours to fill
+              if (String(mine).trim() === String(theirs).trim()) continue;
+              // Both say something and they differ. Keep what is there and
+              // record the disagreement: a revised lens and a sheet sent in
+              // error look identical from here.
+              conflicts[field] = `database ${theirs}, this sheet ${mine}`;
+              delete (lensData as Record<string, unknown>)[field];
+            }
+          } else if (existing.size > 0) {
+            action = "new row, measured on a different sensor";
+            home = db.collection(target.collection)
+              .doc(`${key}__${partKey(lensData.sensorSize) || "OTHERSENSOR"}`);
+          } else {
+            home = db.collection(target.collection).doc(key);
+          }
+        }
+
+        const merged = {
+          ...lensData,
+          id: home.id,
+          partKey: statesAPartNumber(name) ? partKey(name) : null,
+          ...(Object.keys(conflicts).length
+            ? {
+              conflicts,
+              extractionStatus: "needs_review",
+            }
+            : {}),
+        };
+        await home.set(merged, { merge: true });
+
+        /*
+         * The filename-shaped placeholder has done its job. Leaving it would
+         * recreate exactly the duplicate this is meant to prevent.
+         */
+        if (home.id !== docRef.id) await docRef.delete().catch(() => undefined);
+
+        logger.info("Lens extracted successfully", {
+          filePath,
+          name,
+          action,
+          docId: home.id,
+          conflicts: Object.keys(conflicts),
+        });
       }
 
     } catch (err: any) {
@@ -449,6 +656,15 @@ export const onSheetSync = onRequest(
         batch.set(docRef, {
           ...row,
           syncedFromSheet: true,
+          /*
+           * The part number, normalised, so an uploaded datasheet can find
+           * the lens it belongs to.
+           *
+           * Without this every upload creates a new row, because the match
+           * queries this field and the sheet rows would not carry it. The
+           * sync writes every row each time, so one run backfills the lot.
+           */
+          partKey: statesAPartNumber(name) ? partKey(name) : null,
           updatedAt: FieldValue.serverTimestamp(),
           ...(existingId ? {} : { createdAt: FieldValue.serverTimestamp() }),
         }, { merge: true });

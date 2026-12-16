@@ -10,6 +10,18 @@ import { Progress } from '@/components/ui/progress';
 
 const BUCKET = 'studio-3861763439-b3374.firebasestorage.app';
 
+/** What a datasheet can arrive as. Kept in step with fileKind() in the function. */
+const ACCEPTED = /\.(pdf|jpe?g|png|webp|heic|xlsx|xls|csv)$/i;
+
+const CONTENT_TYPES: Record<string, string> = {
+  pdf: 'application/pdf',
+  jpg: 'image/jpeg', jpeg: 'image/jpeg',
+  png: 'image/png', webp: 'image/webp', heic: 'image/heic',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  xls: 'application/vnd.ms-excel',
+  csv: 'text/csv',
+};
+
 /*
  * Which folder the file lands in decides which database it joins.
  *
@@ -33,9 +45,19 @@ export function PdfUploader({ folder = 'lens-pdfs', label = 'Upload PDF' }: PdfU
     const files = Array.from(event.target.files || []);
     if (!files.length || !auth) return;
 
-    const pdfs = files.filter(f => f.name.endsWith('.pdf'));
+    /*
+     * Suppliers send what they have: a PDF, a photo of a printed sheet, or a
+     * spreadsheet. A spreadsheet is stored and queued for review rather than
+     * read automatically, because its figures are in cells and deserve the
+     * spreadsheet reader rather than a model's reading of a picture of them.
+     */
+    const pdfs = files.filter(f => ACCEPTED.test(f.name));
     if (!pdfs.length) {
-      toast({ variant: 'destructive', title: 'Invalid file', description: 'Please select PDF files only.' });
+      toast({
+        variant: 'destructive',
+        title: 'Cannot read that file',
+        description: 'Datasheets can be PDF, a photo (jpg, png, webp, heic) or a spreadsheet (xlsx, xls, csv).',
+      });
       return;
     }
 
@@ -53,7 +75,10 @@ export function PdfUploader({ folder = 'lens-pdfs', label = 'Upload PDF' }: PdfU
         const response = await fetch(url, {
           method: 'POST',
           headers: {
-            'Content-Type': 'application/pdf',
+            // The stored content type has to match the file, or the storage
+            // rules reject it and the function cannot tell what it is.
+            'Content-Type': CONTENT_TYPES[(file.name.split('.').pop() ?? '').toLowerCase()]
+              ?? 'application/octet-stream',
             'Authorization': `Firebase ${token}`,
           },
           body: file,
@@ -95,7 +120,7 @@ export function PdfUploader({ folder = 'lens-pdfs', label = 'Upload PDF' }: PdfU
         ref={fileInputRef}
         onChange={handleFileChange}
         className="hidden"
-        accept=".pdf"
+        accept=".pdf,.jpg,.jpeg,.png,.webp,.heic,.xlsx,.xls,.csv"
         multiple
       />
     </>

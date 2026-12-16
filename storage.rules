@@ -59,7 +59,22 @@ service firebase.storage {
      */
     function isDatasheet() {
       return request.resource.size < 50 * 1024 * 1024
-        && request.resource.contentType.matches('application/pdf');
+        && (
+          request.resource.contentType.matches('application/pdf')
+          // A photo of a printed sheet is a datasheet too. Suppliers send
+          // them constantly, and the reader handles them the same way it
+          // handles a PDF with no text layer.
+          || request.resource.contentType.matches('image/jpeg')
+          || request.resource.contentType.matches('image/png')
+          || request.resource.contentType.matches('image/webp')
+          || request.resource.contentType.matches('image/heic')
+          // Spreadsheets are stored and queued for review rather than read
+          // by a model: their figures are in cells, and guessing at a
+          // picture of a number we could have read exactly is a bad trade.
+          || request.resource.contentType.matches('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+          || request.resource.contentType.matches('application/vnd.ms-excel')
+          || request.resource.contentType.matches('text/csv')
+        );
     }
   }
 }
