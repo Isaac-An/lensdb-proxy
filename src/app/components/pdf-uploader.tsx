@@ -67,8 +67,38 @@ export function PdfUploader({ folder = 'lens-pdfs', label = 'Upload PDF' }: PdfU
     try {
       const token = await getIdToken(auth.currentUser!);
       let completed = 0;
+      let skipped = 0;
 
       for (const file of pdfs) {
+        /*
+         * Has this exact file been uploaded before?
+         *
+         * Uploading the same name again replaces the stored file without a
+         * word, and the replacement might be a different revision of the
+         * drawing. Worth a question: the person uploading usually knows
+         * whether they meant to.
+         */
+        const already = await fetch(
+          `https://firebasestorage.googleapis.com/v0/b/${BUCKET}/o/`
+          + `${encodeURIComponent(`${folder}/${file.name}`)}`,
+          { headers: { Authorization: `Firebase ${token}` } },
+        ).then(r => r.ok).catch(() => false);
+
+        if (already) {
+          const replace = window.confirm(
+            `${file.name} has already been uploaded.\n\n`
+            + 'Uploading it again replaces the stored file and re-reads it. '
+            + 'Any figures you have corrected by hand on that lens stay as they are.\n\n'
+            + 'Upload it again?',
+          );
+          if (!replace) {
+            skipped += 1;
+            completed += 1;
+            setProgress(Math.round((completed / pdfs.length) * 100));
+            continue;
+          }
+        }
+
         const encodedPath = encodeURIComponent(`${folder}/${file.name}`);
         const url = `https://firebasestorage.googleapis.com/v0/b/${BUCKET}/o?name=${encodedPath}&uploadType=media`;
 
@@ -93,11 +123,17 @@ export function PdfUploader({ folder = 'lens-pdfs', label = 'Upload PDF' }: PdfU
         setProgress(Math.round((completed / pdfs.length) * 100));
       }
 
+      if (skipped === pdfs.length) {
+        toast({ title: 'Nothing uploaded', description: 'Every file was already there.' });
+        return;
+      }
+
       toast({
         title: 'Upload complete',
-        description: folder === 'supplier-datasheets'
-          ? `${pdfs.length} datasheet(s) uploaded. Extraction is running; each lens will appear for review before it joins the searchable set.`
-          : `${pdfs.length} PDF(s) uploaded. AI extraction is running, lenses will appear shortly.`,
+        description: (skipped ? `${skipped} already there, skipped. ` : '')
+          + (folder === 'supplier-datasheets'
+          ? `${pdfs.length - skipped} datasheet(s) uploaded. Extraction is running; each lens will appear for review before it joins the searchable set.`
+          : `${pdfs.length - skipped} file(s) uploaded. AI extraction is running, lenses will appear shortly.`),
       });
     } catch (err: any) {
       toast({ variant: 'destructive', title: 'Upload failed', description: err.message });
