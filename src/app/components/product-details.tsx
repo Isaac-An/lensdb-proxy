@@ -9,6 +9,7 @@ import { FileText, Pencil, X, Save, Trash2, RefreshCw, Calculator, StickyNote, C
 import { Badge } from '@/components/ui/badge';
 import { useFirebase } from '@/firebase';
 import { LensComparison } from './lens-comparison';
+import { FovCalculator } from './fov-calculator';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
 import { doc, setDoc, deleteDoc, collection, getDocs, addDoc, serverTimestamp } from 'firebase/firestore';
 import { useToast } from '@/hooks/use-toast';
@@ -20,86 +21,6 @@ type ProductDetailsProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
 };
-
-const SENSOR_PRESETS: Record<string, { w: number; h: number; d: number }> = {
-  '1" (12.8x9.6mm)':         { w: 12.8,  h: 9.6,   d: 16.0  },
-  '1/1.2" (10.67x8mm)':      { w: 10.67, h: 8,     d: 13.33 },
-  '1/1.72" (9.07x5.1mm)':    { w: 9.07,  h: 5.1,   d: 10.42 },
-  '1/1.8" (7.18x5.32mm)':    { w: 7.18,  h: 5.32,  d: 8.93  },
-  '1/2" (6.4x4.8mm)':        { w: 6.4,   h: 4.8,   d: 8.0   },
-  '1/2.3" (6.16x4.62mm)':    { w: 6.16,  h: 4.62,  d: 7.70  },
-  '1/2.4" (5.79x4.01mm)':    { w: 5.79,  h: 4.01,  d: 7.04  },
-  '1/2.44" (5.67x3.89mm)':   { w: 5.67,  h: 3.89,  d: 6.87  },
-  '1/2.5" (5.76x4.29mm)':    { w: 5.76,  h: 4.29,  d: 7.18  },
-  '1/2.53" (5.70x4.28mm)':   { w: 5.70,  h: 4.28,  d: 7.13  },
-  '1/2.6" (5.55x4.17mm)':    { w: 5.55,  h: 4.17,  d: 6.94  },
-  '1/2.7" (5.37x4.04mm)':    { w: 5.37,  h: 4.04,  d: 6.71  },
-  '1/2.8" (5.12x3.84mm)':    { w: 5.12,  h: 3.84,  d: 6.40  },
-  '1/2.9" (4.96x3.72mm)':    { w: 4.96,  h: 3.72,  d: 6.20  },
-  '1/3" (4.8x3.6mm)':        { w: 4.8,   h: 3.6,   d: 6.0   },
-  '1/3.2" (4.54x3.42mm)':    { w: 4.54,  h: 3.42,  d: 5.68  },
-  '1/3.6" (4x3mm)':          { w: 4,     h: 3,     d: 5.0   },
-  '1/3.9" (3.69x2.77mm)':    { w: 3.69,  h: 2.77,  d: 4.61  },
-  '1/4" (3.2x2.4mm)':        { w: 3.2,   h: 2.4,   d: 4.0   },
-  '1/4.3" (2.98x2.23mm)':    { w: 2.98,  h: 2.23,  d: 3.72  },
-  '1/4.5" (2.84x2.13mm)':    { w: 2.84,  h: 2.13,  d: 3.55  },
-  '1/5" (2.88x2.16mm)':      { w: 2.88,  h: 2.16,  d: 3.60  },
-  '1/6" (2.4x1.8mm)':        { w: 2.4,   h: 1.8,   d: 3.0   },
-  '1/7" (2.16x1.62mm)':      { w: 2.16,  h: 1.62,  d: 2.70  },
-  '1/7.25" (2.09x1.57mm)':   { w: 2.09,  h: 1.57,  d: 2.61  },
-  '1/7.5" (2.0x1.5mm)':      { w: 2.0,   h: 1.5,   d: 2.5   },
-  '1/9" (1.6x1.2mm)':        { w: 1.6,   h: 1.2,   d: 2.0   },
-  '1/10" (1.28x0.96mm)':     { w: 1.28,  h: 0.96,  d: 1.60  },
-  'APS-C (23.5x15.6mm)':     { w: 23.5,  h: 15.6,  d: 28.21 },
-  'AR0145 (1/4.3")':          { w: 2.98,  h: 2.23,  d: 3.72  },
-  'AR0234 (1/2.6")':          { w: 5.55,  h: 4.17,  d: 6.94  },
-  'AR0246 (1/4")':            { w: 3.2,   h: 2.4,   d: 4.0   },
-  'AR0522D (1/2.5")':         { w: 5.76,  h: 4.29,  d: 7.18  },
-  'AR0822 (1/1.8")':          { w: 7.18,  h: 5.32,  d: 8.93  },
-  'AR0823AT (1/1.8")':        { w: 7.18,  h: 5.32,  d: 8.93  },
-  'AR0830 (1/2.9")':          { w: 4.96,  h: 3.72,  d: 6.20  },
-  'AR1335 (1/3.2")':          { w: 4.54,  h: 3.42,  d: 5.68  },
-  'AR2020 (1/1.8")':          { w: 7.18,  h: 5.32,  d: 8.93  },
-  'Full Frame (36x24mm)':     { w: 36,    h: 24,    d: 43.27 },
-  'GC2053 (1/2.9")':          { w: 4.96,  h: 3.72,  d: 6.20  },
-  'GC4023 (1/2.7")':          { w: 5.37,  h: 4.04,  d: 6.71  },
-  'IMX178 (1/1.8")':          { w: 7.18,  h: 5.32,  d: 8.93  },
-  'IMX317 (1/2.5")':          { w: 5.76,  h: 4.29,  d: 7.18  },
-  'IMX334 (1/1.8")':          { w: 7.18,  h: 5.32,  d: 8.93  },
-  'IMX335 (1/2.8")':          { w: 5.12,  h: 3.84,  d: 6.40  },
-  'IMX347 (1/2")':            { w: 6.4,   h: 4.8,   d: 8.0   },
-  'IMX377 (1/2.3")':          { w: 6.16,  h: 4.62,  d: 7.70  },
-  'IMX385 (1/2")':            { w: 6.4,   h: 4.8,   d: 8.0   },
-  'IMX415 (1/2.8")':          { w: 5.12,  h: 3.84,  d: 6.40  },
-  'IMX477 (1/2.5")':          { w: 5.76,  h: 4.29,  d: 7.18  },
-  'IMX477/IMX378 (1/2.3")':   { w: 6.16,  h: 4.62,  d: 7.70  },
-  'IMX568 (1/1.8")':          { w: 7.18,  h: 5.32,  d: 8.93  },
-  'IMX577 (1/2.3")':          { w: 6.16,  h: 4.62,  d: 7.70  },
-  'IMX586 (1/2")':            { w: 6.4,   h: 4.8,   d: 8.0   },
-  'IMX675 (1/2.8")':          { w: 5.12,  h: 3.84,  d: 6.40  },
-  'IMX678 (1/1.8")':          { w: 7.18,  h: 5.32,  d: 8.93  },
-  'IMX728 (1/1.72")':         { w: 9.07,  h: 5.1,   d: 10.42 },
-  'MIRA050 (1/7")':           { w: 2.16,  h: 1.62,  d: 2.70  },
-  'MIRA220 (1/2.7")':         { w: 5.37,  h: 4.04,  d: 6.71  },
-  'OS05A20 (1/2.7")':         { w: 5.37,  h: 4.04,  d: 6.71  },
-  'OV2311 (1/2.9")':          { w: 4.96,  h: 3.72,  d: 6.20  },
-  'OV5675 (1/5")':            { w: 2.88,  h: 2.16,  d: 3.60  },
-  'OV7251 (1/7.5")':          { w: 2.0,   h: 1.5,   d: 2.5   },
-  'OX03J10 (1/2.4")':         { w: 5.79,  h: 4.01,  d: 7.04  },
-  'OX05B1S (1/2.53")':        { w: 5.70,  h: 4.28,  d: 7.13  },
-  'SC301IoT (1/2.8")':        { w: 5.12,  h: 3.84,  d: 6.40  },
-  'SC4210 (1/1.8")':          { w: 7.18,  h: 5.32,  d: 8.93  },
-  'SC501AI (1/2.7")':         { w: 5.37,  h: 4.04,  d: 6.71  },
-  'ST VB1740 (1/3")':         { w: 4.3,   h: 3.2,   d: 5.33  },
-  'ST VD1943 (1/2.5")':       { w: 5.76,  h: 4.29,  d: 7.18  },
-  'ST VD55G1 (1/10")':        { w: 1.28,  h: 0.96,  d: 1.60  },
-  'ST VD56G3 (1/4")':         { w: 3.2,   h: 2.4,   d: 4.0   },
-  'VD66GY (1/4")':            { w: 3.2,   h: 2.4,   d: 4.0   },
-};
-
-function calcFov(sensorDim: number, efl: number): number {
-  return 2 * (180 / Math.PI) * Math.atan(sensorDim / (2 * efl));
-}
 
 const TEXT = 'rgba(76,76,76,1)';
 const TEXT_MUTED = 'rgba(28,28,28,1)';
@@ -121,75 +42,6 @@ const backdropStyle = {
 const inputStyle = { background: 'white', border: '1px solid #d1d5db', color: TEXT };
 const divider = <div style={{ height: '1px', background: 'rgb(134,134,134)', margin: '4px 0' }} />;
 
-function FovCalculator({ lensEfl }: { lensEfl: string | null | undefined }) {
-  const [sensorPreset, setSensorPreset] = useState('');
-  const [customW, setCustomW] = useState('');
-  const [customH, setCustomH] = useState('');
-  const [eflOverride, setEflOverride] = useState('');
-
-  const eflNum = useMemo(() => {
-    if (eflOverride) return parseFloat(eflOverride);
-    return parseFloat(String(lensEfl ?? ''));
-  }, [eflOverride, lensEfl]);
-
-  const dims = useMemo(() => {
-    if (sensorPreset && sensorPreset !== 'custom' && SENSOR_PRESETS[sensorPreset]) return SENSOR_PRESETS[sensorPreset];
-    const w = parseFloat(customW);
-    const h = parseFloat(customH);
-    if (!isNaN(w) && !isNaN(h) && w > 0 && h > 0) return { w, h, d: Math.sqrt(w * w + h * h) };
-    return null;
-  }, [sensorPreset, customW, customH]);
-
-  const results = useMemo(() => {
-    if (!dims || isNaN(eflNum) || eflNum <= 0) return null;
-    return {
-      horizontal: calcFov(dims.w, eflNum),
-      vertical: calcFov(dims.h, eflNum),
-      diagonal: calcFov(dims.d, eflNum),
-    };
-  }, [dims, eflNum]);
-
-  return (
-    <div className="space-y-4">
-      <div className="space-y-1.5">
-        <Label className="text-xs font-semibold uppercase tracking-wide" style={{ color: TEXT_MUTED }}>Sensor</Label>
-        <Select value={sensorPreset} onValueChange={v => { setSensorPreset(v); setCustomW(''); setCustomH(''); }}>
-          <SelectTrigger className="h-8 text-xs" style={inputStyle}><SelectValue placeholder="Select sensor..." /></SelectTrigger>
-          <SelectContent>
-            <SelectItem value="custom">Custom</SelectItem>
-            {Object.keys(SENSOR_PRESETS).map(k => <SelectItem key={k} value={k} className="text-xs">{k}</SelectItem>)}
-          </SelectContent>
-        </Select>
-      </div>
-      {(!sensorPreset || sensorPreset === 'custom') && (
-        <div className="space-y-1.5">
-          <Label className="text-xs font-semibold uppercase tracking-wide" style={{ color: TEXT_MUTED }}>Custom size (mm)</Label>
-          <div className="flex gap-2">
-            <Input type="number" placeholder="Width" value={customW} onChange={e => setCustomW(e.target.value)} className="h-8 text-xs" style={inputStyle} />
-            <Input type="number" placeholder="Height" value={customH} onChange={e => setCustomH(e.target.value)} className="h-8 text-xs" style={inputStyle} />
-          </div>
-        </div>
-      )}
-      <div className="space-y-1.5">
-        <Label className="text-xs font-semibold uppercase tracking-wide" style={{ color: TEXT_MUTED }}>EFL (mm)</Label>
-        <Input type="number" placeholder={lensEfl ? `${lensEfl} (from lens)` : 'Enter EFL...'} value={eflOverride} onChange={e => setEflOverride(e.target.value)} className="h-8 text-xs" style={inputStyle} />
-        {!eflOverride && lensEfl && <p className="text-xs" style={{ color: TEXT_MUTED }}>Using lens EFL: {lensEfl}mm</p>}
-      </div>
-      {results ? (
-        <div className="rounded-xl p-3 space-y-2" style={{ background: 'rgba(249,250,251,1)', border: '1px solid #e5e7eb' }}>
-          {[['Horizontal', results.horizontal], ['Vertical', results.vertical], ['Diagonal', results.diagonal]].map(([label, val]) => (
-            <div key={label as string} className="flex justify-between text-xs">
-              <span style={{ color: TEXT_MUTED }}>{label}</span>
-              <span className="font-semibold" style={{ color: TEXT }}>{(val as number).toFixed(1)}°</span>
-            </div>
-          ))}
-        </div>
-      ) : (
-        <p className="text-xs" style={{ color: TEXT_MUTED }}>{!dims ? 'Select a sensor to calculate FOV.' : 'Enter a valid EFL to calculate.'}</p>
-      )}
-    </div>
-  );
-}
 
 const formatValue = (value: string | number | undefined | null, unit: string = '') => {
   if (value === null || value === undefined || String(value).trim() === '') return 'N/A';
@@ -427,7 +279,7 @@ export function ProductDetails({ lens, open, onOpenChange, isAdmin = false }: Pr
           {showFov && (
             <div className="w-64 shrink-0 overflow-y-auto p-6" style={{ borderRight: '1px solid #e5e7eb', background: 'rgba(249,250,251,0.8)' }}>
               <p className="text-sm font-semibold mb-4" style={{ color: TEXT }}>FOV Calculator</p>
-              <FovCalculator lensEfl={lens.efl} />
+              <FovCalculator lens={lens} />
             </div>
           )}
 
