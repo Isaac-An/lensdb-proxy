@@ -315,6 +315,42 @@ export function SupplierProductDetails({ lens, open, onOpenChange }: ProductDeta
               )}
             </div>
 
+            {/*
+              A datasheet that covers more than one sensor is not one lens.
+              SYT6041E quotes a field of view for 1/2.5" and again for 1/3",
+              so the extractor correctly returns two and stages them rather
+              than inventing a single lens from both. Without this the card
+              showed a name and fourteen empty rows, which reads as a failed
+              extraction when nothing failed.
+            */}
+            {lens.extractionStatus === 'needs_split_review' && (
+              <div className="rounded-md p-3 text-xs my-3 space-y-2"
+                   style={{ background: 'rgba(99,60,180,0.08)', border: '1px solid rgba(99,60,180,0.30)', color: 'rgb(80,45,150)' }}>
+                <p className="font-semibold">
+                  This datasheet covers {lens.stagedLenses?.length ?? 'several'} sensor sizes, so it is more than one lens.
+                </p>
+                <p>
+                  The figures differ per sensor and have not been written to a single row, because
+                  merging them would produce a lens that does not exist. Each variant was read and
+                  is listed below.
+                </p>
+                {!!lens.stagedLenses?.length && (
+                  <ul className="space-y-1 pt-1">
+                    {lens.stagedLenses.map((v: Record<string, unknown>, i: number) => (
+                      <li key={i} style={{ listStyle: 'none' }}>
+                        <span className="font-semibold">{String(v.sensorSize ?? `variant ${i + 1}`)}</span>
+                        {' '}&mdash; EFL {String(v.efl ?? '?')} mm, F{String(v.fNo ?? '?')},
+                        {' '}FOV D/H/V {String(v.fovD ?? '?')}/{String(v.fovH ?? '?')}/{String(v.fovV ?? '?')}&deg;
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <p>
+                  Splitting these into separate lenses is only wired up on My Database at the
+                  moment, not here. The datasheet is saved and attached either way.
+                </p>
+              </div>
+            )}
             {lens.extractionStatus === 'needs_review' && (
               <div className="flex items-start gap-2 rounded-md p-3 text-xs my-3"
                    style={{ background: 'rgba(230,160,30,0.10)', border: '1px solid rgba(230,160,30,0.30)', color: 'rgb(150,100,10)' }}>
