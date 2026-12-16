@@ -8,6 +8,7 @@ import { collection, writeBatch, doc, getDocs } from 'firebase/firestore';
 import { useToast } from '@/hooks/use-toast';
 import * as XLSX from 'xlsx';
 import type { SupplierLens } from '@/app/lib/types';
+import { PdfUploader } from '../pdf-uploader';
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -214,6 +215,14 @@ export function SupplierHeader({
           <FileInput className="mr-2 h-4 w-4" />
           {isImporting ? 'Importing...' : 'Import CSV'}
         </Button>
+
+        {/*
+          Datasheets land in supplier-datasheets/, which the storage trigger
+          routes into supplier_lenses. The spreadsheet import above replaces
+          rows wholesale from the sheet; this adds a lens from the document
+          the supplier actually sent, and keeps that document with it.
+        */}
+        <PdfUploader folder="supplier-datasheets" label="Upload datasheet" />
         <input
           type="file"
           ref={fileInputRef}

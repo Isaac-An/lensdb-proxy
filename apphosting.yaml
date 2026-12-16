@@ -23,6 +23,13 @@ runConfig:
   # - variable: MY_SECRET
   #   secret: mySecretRef
 env:
+  # Vertex region, kept in step with the Cloud Function and the RFQ agent's
+  # vision reading so all the model spend lands in one project and one region.
+  - variable: VERTEX_LOCATION
+    value: europe-west4
+    availability:
+      - BUILD
+      - RUNTIME
   - variable: FIREBASE_STORAGE_BUCKET
     value: studio-3861763439-b3374.firebasestorage.app
     availability:

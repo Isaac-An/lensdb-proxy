@@ -19,7 +19,11 @@ export interface Lens {
   pdfUrl: string | null;
   countryOfOrigin?: string | null;
   sourcePath?: string;
-  extractionStatus?: 'extracted' | 'failed' | 'needs_review' | 'needs_split_review';
+  extractionStatus?: 'extracted' | 'failed' | 'needs_review' | 'needs_split_review' | 'processing';
+  /** Fields the extractor was under 85% sure of. Each needs a person's eye. */
+  uncertainFields?: string[];
+  /** True when the PDF had no text layer and the figures were read off the page. */
+  readFromImage?: boolean;
   stagedLenses?: any[];
   debug_pdfText_sample?: string;
   debug_aiRaw?: string;

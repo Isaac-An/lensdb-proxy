@@ -1,4 +1,5 @@
 import { onObjectFinalized } from "firebase-functions/v2/storage";
+import { GoogleAuth } from "google-auth-library";
 import { onRequest } from "firebase-functions/v2/https";
 import { setGlobalOptions } from "firebase-functions/v2";
 import { logger } from "firebase-functions";
@@ -8,6 +9,131 @@ import { getStorage } from "firebase-admin/storage";
 import crypto from "crypto";
 
 const EXPECTED_BUCKET = "studio-3861763439-b3374.firebasestorage.app";
+
+/*
+ * Extraction runs on Vertex, in this project.
+ *
+ * It used to call the public Gemini endpoint with an API key, which meant a
+ * second billing route and a second secret to look after, outside the budget
+ * and quota set on this project. Vertex uses the function's own service
+ * account, so there is no key to leak or rotate, the spend lands with
+ * everything else, and the RFQ agent's vision reading and this extraction
+ * are the same account and the same region.
+ */
+const VERTEX_LOCATION = process.env.VERTEX_LOCATION || "europe-west4";
+/*
+ * Models are named in a list, not one at a time.
+ *
+ * gemini-2.5-flash was deprecated on 1 December 2026 and simply stopped
+ * existing on Vertex, so extraction failed with a 404 that looked like a
+ * permissions or region problem. These names churn faster than anyone will
+ * remember to check, so the call walks the list and uses the first that
+ * answers, logging which one it was.
+ *
+ * Order is deliberate: newest first, then the one Google currently lists as
+ * not shutting down. 3.6 and 3.7 are left out because they retire on
+ * 28 January 2027 and would only buy a few weeks.
+ *
+ * Set VERTEX_MODEL to pin a single model and skip the list.
+ */
+const VERTEX_MODELS = process.env.VERTEX_MODEL
+  ? [process.env.VERTEX_MODEL]
+  : ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"];
+
+const vertexAuth = new GoogleAuth({
+  scopes: "https://www.googleapis.com/auth/cloud-platform",
+});
+
+async function callVertex(parts: unknown[]): Promise<string> {
+  const project = process.env.GCLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT;
+  if (!project) throw new Error("No project id in the environment, so Vertex cannot be called.");
+
+  const client = await vertexAuth.getClient();
+  const token = await client.getAccessToken();
+  if (!token?.token) throw new Error("Could not get a Vertex access token for this service account.");
+
+  const body = JSON.stringify({
+    contents: [{ role: "user", parts }],
+    // Reading a printed figure has one right answer. A model asked to be
+    // creative about digits is a liability.
+    generationConfig: { temperature: 0, responseMimeType: "application/json" },
+  });
+
+  /*
+   * The region is tried first, then the global endpoint.
+   *
+   * Every model name returned 404 in europe-west4, which is too many to be
+   * deprecation: the newer Gemini models are served from the global endpoint
+   * and the regional ones are not available to every project. Global routes
+   * the request to wherever there is capacity, so it does not keep the
+   * processing in the EU.
+   *
+   * That is an acceptable trade here only because the RFQ carrying the
+   * customer's name never reaches the cloud, so nothing under NDA is in these
+   * documents. If that ever changes, pin VERTEX_LOCATION to an EU region and
+   * make sure a model actually answers there before relying on it.
+   */
+  const endpoints: { location: string; host: string }[] = [
+    { location: VERTEX_LOCATION, host: `${VERTEX_LOCATION}-aiplatform.googleapis.com` },
+    { location: "global", host: "aiplatform.googleapis.com" },
+  ];
+
+  const tried: string[] = [];
+  for (const { location, host } of endpoints) {
+    for (const model of VERTEX_MODELS) {
+      const url = `https://${host}/v1/projects/${project}` +
+        `/locations/${location}/publishers/google/models/${model}:generateContent`;
+
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token.token}` },
+        body,
+      });
+      const data = await res.json() as any;
+      logger.info("Vertex status", { status: res.status, location, model });
+
+      if (res.ok) {
+        logger.info("Vertex answered", { location, model });
+        return data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+      }
+
+      tried.push(`${location}/${model} -> ${res.status}`);
+      /*
+       * Only a missing model is worth trying another name for. A 403 is
+       * permissions and a 400 is a bad request: both would fail identically
+       * everywhere, so retrying spends money and buries the real error.
+       */
+      if (res.status !== 404) {
+        throw new Error(
+          `Vertex error ${res.status} on ${location}/${model}: ${JSON.stringify(data).slice(0, 400)}`,
+        );
+      }
+    }
+  }
+  throw new Error(
+    `No Vertex model answered. Tried: ${tried.join(", ")}. Check Model Garden for which ` +
+    "models this project can use, then set VERTEX_MODEL and VERTEX_LOCATION to match.",
+  );
+}
+/*
+ * Two regions, and it cannot be one.
+ *
+ * The storage bucket is in asia-east1, and a storage-triggered function has
+ * to live in the same region as the bucket it listens to. A bucket's location
+ * is fixed when it is created, so this cannot move without creating a new
+ * bucket and migrating every datasheet, which would change every pdfUrl
+ * already stored against a lens.
+ *
+ * Meanwhile no Gemini Flash model runs in asia-east1 at all, so the model
+ * cannot come here either. The function therefore runs beside its bucket and
+ * calls Vertex in europe-west4 across regions. That costs a few hundred
+ * milliseconds on a background extraction, which is not worth a migration.
+ *
+ * Worth knowing for the NDA question: the datasheets sit at rest in Taiwan,
+ * not the EU. The region the model runs in does not change where the files
+ * live. If EU residency for the documents themselves matters, it is the
+ * bucket that has to move, not this.
+ */
 setGlobalOptions({ region: "asia-east1", memory: "1GiB" });
 
 function initAdmin() {
@@ -62,7 +188,7 @@ function pickRelevantText(pdfText: string, maxLen: number): string {
 }
 
 export const onLensPdfUploaded = onObjectFinalized(
-  { bucket: EXPECTED_BUCKET, secrets: ["GEMINI_API_KEY"] },
+  { bucket: EXPECTED_BUCKET },
   async (event) => {
     initAdmin();
     const filePath = event.data.name || "";
@@ -73,20 +199,64 @@ export const onLensPdfUploaded = onObjectFinalized(
       return;
     }
 
+    /*
+     * The folder decides which database the lens goes into.
+     *
+     * This trigger fires on every object in the bucket and used to write
+     * everything into "products", the Appleye collection, whatever folder it
+     * arrived in. A supplier datasheet would have landed in the wrong
+     * database without saying so. Supplier sheets go under
+     * supplier-datasheets/ and into supplier_lenses; anything in a folder we
+     * do not recognise is left alone rather than guessed at.
+     */
+    const target = filePath.startsWith("lens-pdfs/")
+      ? { collection: "products", fromSupplier: false }
+      : filePath.startsWith("supplier-datasheets/")
+        ? { collection: "supplier_lenses", fromSupplier: true }
+        : null;
+
+    if (!target) {
+      logger.info("PDF is in no folder we extract from, skipping", { filePath });
+      return;
+    }
+
     logger.info("Processing PDF", { filePath, bucket });
     const db = getFirestore();
     const safeId = filePath.replace(/[^a-zA-Z0-9]/g, "_");
-    const docRef = db.collection("products").doc(safeId);
+    const docRef = db.collection(target.collection).doc(safeId);
 
     try {
-      await docRef.set({ sourcePath: filePath, extractionStatus: "processing", updatedAt: new Date() }, { merge: true });
+      await docRef.set({
+        sourcePath: filePath,
+        extractionStatus: "processing",
+        updatedAt: new Date(),
+        // Marks this row as coming from an uploaded datasheet rather than
+        // from the Google Sheet. onSheetSync uses it to leave the row alone:
+        // without it the next sync would delete every lens added this way,
+        // because it is not a name the sheet knows about.
+        ...(target.fromSupplier ? { source: "datasheet" } : {}),
+      }, { merge: true });
 
       const pdfUrl = await getFirebaseDownloadUrl(bucket, filePath);
       const fullText = await getPdfText(bucket, filePath);
       const relevantText = pickRelevantText(fullText, 12000);
 
-      const apiKey = process.env.GEMINI_API_KEY;
-      logger.info("Gemini API key present", { hasKey: !!apiKey, keyLength: apiKey?.length });
+      /*
+       * Does this PDF have a text layer worth reading?
+       *
+       * Plenty of lens drawings have none at all. Sunny's 2D25A sheet returns
+       * zero characters: every figure on it is drawn, not typed. Feeding that
+       * emptiness to a model produced an empty lens and no explanation, which
+       * is how a datasheet silently fails to become a row.
+       *
+       * The threshold is deliberately low. A sheet with a stray watermark or
+       * a page number and nothing else has no usable text either, and it is
+       * better to send the document itself than to extract from three
+       * characters.
+       */
+      const textCharacters = fullText.replace(/\s/g, "").length;
+      const hasTextLayer = textCharacters >= 200;
+      logger.info("PDF text layer", { filePath, textCharacters, hasTextLayer });
 
       const prompt = `You are a precise optical lens data extractor. This datasheet may describe ONE lens or MULTIPLE lenses for different sensor sizes.
 
@@ -115,26 +285,28 @@ Extract ALL lenses from this datasheet. Return ONLY a valid JSON object with no 
 
 If the datasheet covers multiple sensor sizes, include one entry per sensor size in the lenses array. If it covers only one lens, the array will have one element.
 
-Datasheet text:
-${relevantText}`;
+${hasTextLayer ? `Datasheet text:
+${relevantText}` : `The datasheet is attached as a PDF. Everything on it is drawn rather than typed, so read the figures from the page itself. Read only what is printed: never infer a value from what you know about lenses, and never compute one that is not shown.`}
 
-      const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
-      const aiResponse = await fetch(geminiUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
-      });
+For any field you are less than 85% certain of, leave the field out and name it in uncertainFields. A figure that is wrong but looks confident is far worse than one marked for checking: it gets quoted to a customer. Add "uncertainFields": ["fieldName", ...] to each lens, empty when you are sure of everything you filled in.`;
 
-      const aiData = await aiResponse.json() as any;
-      logger.info("Gemini HTTP status", { status: aiResponse.status });
-      logger.info("Gemini raw response", { raw: JSON.stringify(aiData).slice(0, 1000) });
-
-      if (!aiResponse.ok) {
-        throw new Error(`Gemini API error ${aiResponse.status}: ${JSON.stringify(aiData)}`);
-      }
-
-      const rawText = aiData?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-      logger.info("Gemini text output", { rawText: rawText.slice(0, 500) });
+      /*
+       * With no text layer, send the document itself.
+       *
+       * Vertex reads a PDF straight from the bucket and rasterises it, so an
+       * image-only drawing needs no renderer in this runtime at all. The file
+       * never leaves the project: it is passed by its gs:// path rather than
+       * uploaded anywhere.
+       */
+      const rawText = await callVertex(
+        hasTextLayer
+          ? [{ text: prompt }]
+          : [
+            { fileData: { fileUri: `gs://${bucket}/${filePath}`, mimeType: "application/pdf" } },
+            { text: prompt },
+          ],
+      );
+      logger.info("Vertex text output", { rawText: rawText.slice(0, 500) });
 
       const cleaned = rawText.replace(/```json/g, "").replace(/```/g, "").trim();
       const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
@@ -144,6 +316,14 @@ ${relevantText}`;
 
       // Multi-lens: array of lenses
       const lensArray: any[] = Array.isArray(parsed.lenses) ? parsed.lenses : [parsed];
+
+      // Fields the model said it was under 85% sure of, for the review screen.
+      const uncertainFields: string[] = Array.isArray(lensArray[0]?.uncertainFields)
+        ? lensArray[0].uncertainFields.filter((f: unknown) => typeof f === "string")
+        : [];
+      if (uncertainFields.length) {
+        logger.info("Fields needing a person", { filePath, uncertainFields });
+      }
 
       if (lensArray.length > 1) {
         // Write staging doc for review
@@ -167,7 +347,19 @@ ${relevantText}`;
           id: safeId,
           pdfUrl,
           sourcePath: filePath,
-          extractionStatus: "extracted",
+          /*
+           * A figure the model was unsure of does not count as extracted.
+           *
+           * Under 85% it is a question, not a value, and someone has to look
+           * at the sheet. The same holds for a lens read off a drawing with
+           * no text layer: there is no second source to check it against, so
+           * it is reviewed before it joins the searchable set.
+           */
+          extractionStatus: (uncertainFields.length > 0 || !hasTextLayer)
+            ? "needs_review"
+            : "extracted",
+          uncertainFields,
+          readFromImage: !hasTextLayer,
           updatedAt: new Date(),
           createdAt: new Date(),
           debug_pdfText_sample: fullText.slice(0, 500),
@@ -209,7 +401,7 @@ export const onSheetSync = onRequest(
     const collection = db.collection("supplier_lenses");
 
     // 1. Fetch all existing docs (name → id)
-    const existingSnap = await collection.select("name").get();
+    const existingSnap = await collection.select("name", "source").get();
     const existingByName = new Map<string, string>();
     existingSnap.docs.forEach(doc => {
       const n = (doc.data().name || "").trim();
@@ -219,10 +411,24 @@ export const onSheetSync = onRequest(
     // 2. Incoming names set
     const incomingNames = new Set(rows.map(r => (r.name || "").trim()).filter(Boolean));
 
-    // 3. Delete orphans (in sheet no longer)
+    /*
+     * 3. Delete orphans (in sheet no longer).
+     *
+     * Lenses added from an uploaded datasheet are not in the Google Sheet and
+     * never will be, so without this check the next sync would delete every
+     * one of them: the lens disappears, the datasheet link with it, and
+     * nobody finds out until someone searches for a lens that used to be
+     * there. A row that came from a datasheet is only removed deliberately.
+     */
     const toDelete = existingSnap.docs.filter(doc => {
-      const n = (doc.data().name || "").trim();
+      const data = doc.data();
+      if (data.source === "datasheet") return false;
+      const n = (data.name || "").trim();
       return n && !incomingNames.has(n);
+    });
+    logger.info("onSheetSync: orphans to delete", {
+      count: toDelete.length,
+      keptFromDatasheets: existingSnap.docs.filter(d => d.data().source === "datasheet").length,
     });
     for (let i = 0; i < toDelete.length; i += 500) {
       const batch = db.batch();

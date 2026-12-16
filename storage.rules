@@ -1,0 +1,65 @@
+rules_version = '2';
+
+/*
+ * Storage rules for studio-3861763439-b3374.firebasestorage.app.
+ *
+ * These replace what is in the console today, which is:
+ *
+ *   match /lens-pdfs/{allPaths=**} { allow read, write: if true; }
+ *
+ * That "write: if true" lets anyone on the internet upload to the bucket
+ * without signing in. Every upload starts a model call and creates a lens, so
+ * it is a way to spend Appleye's money and put rows in the database from
+ * outside. Writes here require a signed-in user. The app already signs in
+ * before uploading, so nothing it does breaks.
+ *
+ * Reads stay open, as they are today: the app hands out download URLs that
+ * carry their own token, and datasheets are not secret.
+ *
+ * Two upload folders, and nothing else is writable:
+ *   lens-pdfs/            Appleye datasheets, extracted into products
+ *   supplier-datasheets/  supplier datasheets, extracted into supplier_lenses
+ *
+ * The storage trigger routes on exactly these prefixes, so a file written
+ * anywhere else is never extracted and has no reason to be there.
+ */
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // Datasheets are not secret, and the app serves them through download
+    // URLs that carry their own token, so reads stay open as they were.
+    match /lens-pdfs/{allPaths=**} {
+      allow read: if true;
+      allow write: if isSignedIn() && isDatasheet();
+    }
+
+    match /supplier-datasheets/{allPaths=**} {
+      allow read: if true;
+      allow write: if isSignedIn() && isDatasheet();
+    }
+
+    // Anything outside those two folders is left alone. Nothing reads it and
+    // nothing extracts it, so there is no reason for the app to write it.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    /*
+     * A datasheet, and a plausible size for one.
+     *
+     * The cap is not about storage cost. An upload here starts a model call,
+     * and a 200 MB file dropped in by accident would be an expensive
+     * accident. Delete rules are absent on purpose: a datasheet is the
+     * evidence behind every figure read from it, so removing one is done
+     * deliberately from the console, not by the app.
+     */
+    function isDatasheet() {
+      return request.resource.size < 50 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf');
+    }
+  }
+}

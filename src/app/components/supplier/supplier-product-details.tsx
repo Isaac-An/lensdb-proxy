@@ -4,7 +4,7 @@ import type { SupplierLens, Lens } from '@/app/lib/types';
 import { Badge } from '@/components/ui/badge';
 import { Label } from '@/components/ui/label';
 import { Input } from '@/components/ui/input';
-import { Calculator, X, StickyNote, Pencil, Trash2, Check } from 'lucide-react';
+import { Calculator, X, StickyNote, Pencil, Trash2, Check, FileText, AlertTriangle } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   Select,
@@ -439,6 +439,54 @@ export function SupplierProductDetails({ lens, open, onOpenChange }: ProductDeta
               <DetailItem label="Lens structure" value={lens.lensStructure} />
               {lens.price && <>{divider}<DetailItem label="Price" value={lens.price} /></>}
             </div>
+
+            {divider}
+
+            {/*
+              The original file this lens was read from.
+
+              A figure with no sheet behind it cannot be checked, and a lens
+              read months ago is exactly when someone wants to see the
+              original. The Appleye side has had this; the supplier side had
+              no way to show a datasheet at all.
+            */}
+            <div className="flex justify-between items-center my-3">
+              <p className="text-sm" style={{ color: TEXT_MUTED }}>Datasheet</p>
+              {lens.pdfUrl && lens.pdfUrl.startsWith('https://') ? (
+                <Button asChild size="sm">
+                  <a href={lens.pdfUrl} target="_blank" rel="noopener noreferrer">
+                    <FileText className="mr-2 h-4 w-4" />View
+                  </a>
+                </Button>
+              ) : (
+                <p className="text-sm" style={{ color: TEXT_MUTED }}>Not available</p>
+              )}
+            </div>
+
+            {lens.extractionStatus === 'needs_review' && (
+              <div className="flex items-start gap-2 rounded-md p-3 text-xs my-3"
+                   style={{ background: 'rgba(230,160,30,0.10)', border: '1px solid rgba(230,160,30,0.30)', color: 'rgb(150,100,10)' }}>
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-px" />
+                <div className="space-y-1">
+                  <p>
+                    {lens.readFromImage
+                      ? 'This drawing had no text in it, so the figures were read off the page itself. Nothing here has been checked against a second source.'
+                      : 'Read from a datasheet and not checked yet. Figures below have not been confirmed against the original.'}
+                  </p>
+                  {/*
+                    Naming the fields matters. "Needs review" on its own makes
+                    someone re-check thirteen figures to find the two that
+                    were actually uncertain, so nobody checks any of them.
+                  */}
+                  {!!lens.uncertainFields?.length && (
+                    <p>
+                      <strong>Check these against the datasheet:</strong>{' '}
+                      {lens.uncertainFields.join(', ')}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
 
             <div style={{ height: '1px', background: 'rgba(134,134,134,0.25)', margin: '12px 0' }} />
 

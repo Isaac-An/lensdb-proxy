@@ -10,7 +10,19 @@ import { Progress } from '@/components/ui/progress';
 
 const BUCKET = 'studio-3861763439-b3374.firebasestorage.app';
 
-export function PdfUploader() {
+/*
+ * Which folder the file lands in decides which database it joins.
+ *
+ * The storage trigger routes on the folder: lens-pdfs/ goes to the Appleye
+ * database, supplier-datasheets/ to the supplier one. Passing it here keeps
+ * one uploader for both rather than two that drift apart.
+ */
+type PdfUploaderProps = {
+  folder?: 'lens-pdfs' | 'supplier-datasheets';
+  label?: string;
+};
+
+export function PdfUploader({ folder = 'lens-pdfs', label = 'Upload PDF' }: PdfUploaderProps = {}) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -35,7 +47,7 @@ export function PdfUploader() {
       let completed = 0;
 
       for (const file of pdfs) {
-        const encodedPath = encodeURIComponent(`lens-pdfs/${file.name}`);
+        const encodedPath = encodeURIComponent(`${folder}/${file.name}`);
         const url = `https://firebasestorage.googleapis.com/v0/b/${BUCKET}/o?name=${encodedPath}&uploadType=media`;
 
         const response = await fetch(url, {
@@ -58,7 +70,9 @@ export function PdfUploader() {
 
       toast({
         title: 'Upload complete',
-        description: `${pdfs.length} PDF(s) uploaded. AI extraction is running — lenses will appear shortly.`,
+        description: folder === 'supplier-datasheets'
+          ? `${pdfs.length} datasheet(s) uploaded. Extraction is running; each lens will appear for review before it joins the searchable set.`
+          : `${pdfs.length} PDF(s) uploaded. AI extraction is running, lenses will appear shortly.`,
       });
     } catch (err: any) {
       toast({ variant: 'destructive', title: 'Upload failed', description: err.message });
@@ -73,7 +87,7 @@ export function PdfUploader() {
     <>
       <Button size="sm" onClick={() => fileInputRef.current?.click()} disabled={isUploading}>
         <Upload className="mr-2 h-4 w-4" />
-        {isUploading ? `Uploading... ${progress}%` : 'Upload PDF'}
+        {isUploading ? `Uploading... ${progress}%` : label}
       </Button>
       {isUploading && <Progress value={progress} className="w-32" />}
       <input
